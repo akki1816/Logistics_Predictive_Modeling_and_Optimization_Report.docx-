@@ -1,0 +1,178 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from sklearn.model_selection import train_test_split, KFold, cross_val_score, RandomizedSearchCV
+from sklearn.linear_model import Ridge
+from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+from scipy.optimize import milp, LinearConstraint, Bounds
+
+# ==============================================================================
+# 1. REPRODUCIBLE DATA SIMULATION (5,000 INTER-CITY B2B SHIPMENTS)
+# ==============================================================================
+np.random.seed(42)
+n_samples = 5000
+
+corridors = ['BLR-MAA', 'BLR-HYD', 'BOM-PNQ', 'DEL-JAI', 'CCU-BBI', 'AMD-BOM']
+vehicle_types = ['LCV_3.5T', 'MCV_10T', 'HCV_18T', 'Trailer_32T']
+weather_conds = ['Clear', 'Light_Rain', 'Heavy_Monsoon', 'Dense_Fog']
+cargo_cats = ['FMCG', 'Pharma_ColdChain', 'Auto_Components', 'Electronics', 'Textiles']
+
+corridor_dist = {'BLR-MAA': 350, 'BLR-HYD': 570, 'BOM-PNQ': 150, 'DEL-JAI': 280, 'CCU-BBI': 440, 'AMD-BOM': 530}
+vehicle_speed = {'LCV_3.5T': 52.0, 'MCV_10T': 46.0, 'HCV_18T': 40.0, 'Trailer_32T': 36.0}
+vehicle_cap   = {'LCV_3.5T': 3500, 'MCV_10T': 10000, 'HCV_18T': 18000, 'Trailer_32T': 32000}
+
+corr_arr  = np.random.choice(corridors, size=n_samples, p=[0.22, 0.20, 0.18, 0.16, 0.12, 0.12])
+veh_arr   = np.random.choice(vehicle_types, size=n_samples, p=[0.25, 0.35, 0.25, 0.15])
+weath_arr = np.random.choice(weather_conds, size=n_samples, p=[0.65, 0.20, 0.08, 0.07])
+cargo_arr = np.random.choice(cargo_cats, size=n_samples, p=[0.30, 0.15, 0.25, 0.15, 0.15])
+
+distance_km   = np.round(np.array([corridor_dist[c] for c in corr_arr]) * np.random.uniform(0.92, 1.12, n_samples), 1)
+num_stops     = np.random.poisson(lam=2.5, size=n_samples) + 1
+dispatch_hour = np.random.randint(0, 24, size=n_samples)
+day_of_week   = np.random.randint(0, 7, size=n_samples)
+is_month_end  = np.random.choice([0, 1], size=n_samples, p=[0.80, 0.20])
+
+cap_arr = np.array([vehicle_cap[v] for v in veh_arr])
+payload_kg = np.round(cap_arr * np.random.uniform(0.45, 0.98, size=n_samples), 0)
+traffic_index = np.round(np.clip(
+    np.random.normal(5.2, 1.8, size=n_samples) +
+    np.where(((dispatch_hour >= 8) & (dispatch_hour <= 11)) | ((dispatch_hour >= 17) & (dispatch_hour <= 21)), 1.8, -0.5),
+    1.0, 10.0), 2)
+
+# Target Variable: Actual Transit Duration (Hours)
+base_drive = distance_km / np.array([vehicle_speed[v] for v in veh_arr])
+stop_dwell = num_stops * np.where(cargo_arr == 'Pharma_ColdChain', 0.85, 0.60)
+traffic_penalty = (traffic_index / 10.0) * (distance_km / 110.0) * 1.45
+weather_mult = np.select(
+    [weath_arr == 'Clear', weath_arr == 'Light_Rain', weath_arr == 'Heavy_Monsoon'],
+    [1.0, 1.12, 1.38], default=1.32
+)
+peak_penalty = np.where(is_month_end == 1, 1.15, 0.0) + np.where(day_of_week >= 5, 0.45, 0.0)
+weight_penalty = (payload_kg / cap_arr) * 0.75
+interaction_effect = 0.0008 * distance_km * (traffic_index ** 1.3)
+noise = np.random.normal(0, 0.55, size=n_samples)
+
+transit_time_hrs = np.round(np.maximum(
+    1.5, (base_drive * weather_mult) + stop_dwell + traffic_penalty + peak_penalty + weight_penalty + interaction_effect + noise
+), 2)
+
+df = pd.DataFrame({
+    'corridor': corr_arr, 'vehicle_type': veh_arr, 'weather': weath_arr, 'cargo_category': cargo_arr,
+    'distance_km': distance_km, 'payload_kg': payload_kg, 'num_stops': num_stops,
+    'dispatch_hour': dispatch_hour, 'day_of_week': day_of_week, 'is_month_end': is_month_end,
+    'traffic_index': traffic_index, 'transit_time_hrs': transit_time_hrs
+})
+
+# ==============================================================================
+# 2. DOMAIN FEATURE ENGINEERING & TRAIN-TEST SPLIT
+# ==============================================================================
+df['load_utilization'] = df['payload_kg'] / df['vehicle_type'].map(vehicle_cap)
+df['is_peak_dispatch'] = (((df['dispatch_hour'] >= 8) & (df['dispatch_hour'] <= 11)) |
+                          ((df['dispatch_hour'] >= 17) & (df['dispatch_hour'] <= 21))).astype(int)
+df['dist_x_traffic']   = df['distance_km'] * df['traffic_index']
+
+X = df.drop(columns=['transit_time_hrs'])
+y = df['transit_time_hrs']
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.20, random_state=42)
+
+cat_cols = ['corridor', 'vehicle_type', 'weather', 'cargo_category']
+num_cols = ['distance_km', 'payload_kg', 'num_stops', 'dispatch_hour', 'day_of_week',
+            'is_month_end', 'traffic_index', 'load_utilization', 'is_peak_dispatch', 'dist_x_traffic']
+
+preprocessor = ColumnTransformer([
+    ('num', StandardScaler(), num_cols),
+    ('cat', OneHotEncoder(handle_unknown='ignore', drop='first'), cat_cols)
+])
+
+# ==============================================================================
+# 3. MODEL BENCHMARKING, CROSS-VALIDATION & HYPERPARAMETER TUNING
+# ==============================================================================
+models = {
+    'Ridge Regression (Baseline)': Ridge(alpha=1.0),
+    'Random Forest Regressor': RandomForestRegressor(n_estimators=150, max_depth=14, random_state=42, n_jobs=-1),
+    'Gradient Boosting (Default)': GradientBoostingRegressor(n_estimators=150, learning_rate=0.08, max_depth=5, random_state=42)
+}
+
+cv = KFold(n_splits=5, shuffle=True, random_state=42)
+print("--- MODEL EVALUATION SUMMARY ---")
+for name, model in models.items():
+    pipe = Pipeline([('prep', preprocessor), ('model', model)])
+    cv_rmse = -cross_val_score(pipe, X_train, y_train, cv=cv, scoring='neg_root_mean_squared_error').mean()
+    pipe.fit(X_train, y_train)
+    preds = pipe.predict(X_test)
+    rmse = np.sqrt(mean_squared_error(y_test, preds))
+    mae = mean_absolute_error(y_test, preds)
+    r2 = r2_score(y_test, preds)
+    mape = np.mean(np.abs((y_test - preds) / y_test)) * 100
+    print(f"{name:30s} | CV_RMSE: {cv_rmse:.4f} | Test_RMSE: {rmse:.4f} | MAE: {mae:.4f} | MAPE: {mape:.2f}% | R2: {r2:.4f}")
+
+# Hyperparameter Tuning on Gradient Boosting Regressor
+gb_pipe = Pipeline([('prep', preprocessor), ('model', GradientBoostingRegressor(random_state=42))])
+param_dist = {
+    'model__n_estimators': [150, 220, 300],
+    'model__learning_rate': [0.04, 0.06, 0.08, 0.10],
+    'model__max_depth': [4, 5, 6],
+    'model__subsample': [0.8, 0.9, 1.0],
+    'model__min_samples_leaf': [5, 10, 15]
+}
+search = RandomizedSearchCV(gb_pipe, param_distributions=param_dist, n_iter=12, cv=4,
+                            scoring='neg_root_mean_squared_error', random_state=42, n_jobs=-1)
+search.fit(X_train, y_train)
+best_gb = search.best_estimator_
+best_preds = best_gb.predict(X_test)
+
+print(f"{'Tuned Gradient Boosting':30s} | CV_RMSE: {-search.best_score_:.4f} | "
+      f"Test_RMSE: {np.sqrt(mean_squared_error(y_test, best_preds)):.4f} | "
+      f"MAE: {mean_absolute_error(y_test, best_preds):.4f} | "
+      f"MAPE: {np.mean(np.abs((y_test - best_preds) / y_test)) * 100:.2f}% | "
+      f"R2: {r2_score(y_test, best_preds):.4f}")
+print("Best Hyperparameters:", search.best_params_)
+
+# ==============================================================================
+# 4. PRESCRIPTIVE DISPATCH OPTIMIZATION (MILP)
+# ==============================================================================
+sample_orders = X_test.sample(n=60, random_state=42).copy().reset_index(drop=True)
+sched_pred = best_gb.predict(sample_orders)
+
+# Simulate Off-Peak Night Dispatch (01:00 AM)
+offpeak_orders = sample_orders.copy()
+offpeak_orders['dispatch_hour']    = 1
+offpeak_orders['is_peak_dispatch'] = 0
+offpeak_orders['traffic_index']    = np.maximum(1.5, offpeak_orders['traffic_index'] - 2.3)
+offpeak_orders['dist_x_traffic']   = offpeak_orders['distance_km'] * offpeak_orders['traffic_index']
+offpeak_pred = best_gb.predict(offpeak_orders)
+
+# Cost Parameters (INR)
+sla_deadline = (sample_orders['distance_km'] / 36.0) + 4.8
+freight_cost = sample_orders['distance_km'] * 38.0
+sched_delay  = np.maximum(0, sched_pred - sla_deadline)
+offpeak_delay = np.maximum(0, offpeak_pred - sla_deadline)
+
+cost_sched   = freight_cost + sched_delay * 1850.0
+cost_offpeak = freight_cost + offpeak_delay * 1850.0 + 650.0  # INR 650 night shift allowance
+
+# Solve MILP: Max 35 night-shift dock slots available
+c = (cost_offpeak - cost_sched).values
+opt_res = milp(
+    c=c,
+    integrality=np.ones(len(sample_orders)),
+    bounds=Bounds(np.zeros(len(sample_orders)), np.ones(len(sample_orders))),
+    constraints=LinearConstraint(np.ones((1, len(sample_orders))), -np.inf, 35)
+)
+x_opt = np.round(opt_res.x).astype(int)
+
+baseline_cost = cost_sched.sum()
+optimized_cost = cost_sched[x_opt == 0].sum() + cost_offpeak[x_opt == 1].sum()
+savings = baseline_cost - optimized_cost
+
+print("\n--- MILP OPTIMIZATION SUMMARY (60 DAILY SHIPMENTS) ---")
+print(f"Baseline Daily Cost:       INR {baseline_cost:,.2f}")
+print(f"MILP-Optimized Daily Cost: INR {optimized_cost:,.2f}")
+print(f"Daily Cost Savings:        INR {savings:,.2f} ({(savings / baseline_cost) * 100:.2f}%)")
+print(f"Night Dock Slots Used:     {x_opt.sum()} / 35")
+print(f"SLA Breaches Reduced:      {(sched_delay > 0).sum()} -> {(np.where(x_opt == 1, offpeak_delay, sched_delay) > 0).sum()}")
+print(f"Avg Transit Time Saved:    {(sched_pred - np.where(x_opt == 1, offpeak_pred, sched_pred)).mean():.2f} hrs")
